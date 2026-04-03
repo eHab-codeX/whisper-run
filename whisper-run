@@ -1,0 +1,437 @@
+#!/usr/bin/env bash
+
+# Advanced Faster-Whisper transcription tool
+# - GPU memory optimization & monitoring
+# - Progress persistence (resume interrupted jobs)
+# - Smart output organization
+# - Performance metrics & logging
+# - Dynamic batch sizing
+# - Cleanup & temp file management
+
+set -euo pipefail
+
+MODEL_PATH="${MODEL_PATH:-/home/ehab/.cache/faster-whisper/medium}"
+PYTHON="${PYTHON:-/home/ehab/whisper-env/bin/python3}"
+BATCH_SIZE="${BATCH_SIZE:-1}"
+COMPUTE_TYPE="${COMPUTE_TYPE:-float16}"
+MAX_RETRIES=3
+STATE_DIR="${STATE_DIR:-.whisper-state}"
+LOG_FILE="${STATE_DIR}/transcription.log"
+PROGRESS_FILE="${STATE_DIR}/progress.json"
+
+# Color codes
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+usage() {
+    cat << EOF
+${BLUE}Advanced Faster-Whisper Transcription Tool${NC}
+
+${BLUE}Usage:${NC}
+  whisper-run [OPTIONS] <file_or_folder>
+
+${BLUE}Options:${NC}
+  --batch N              Parallel jobs (default: 1)
+  --compute TYPE         float16/int8/float32 (default: float16)
+  --beam N               Beam size (default: 5)
+  --no-vad              Disable VAD filter
+  --gpu-mem PCT         GPU memory threshold (default: 80)
+  --output DIR          Output directory (default: same as input)
+  --organize            Organize outputs by type (txt/srt/vtt/json)
+  --resume              Resume interrupted job
+  --clean               Clean state & logs before start
+  --verbose             Verbose logging
+
+${BLUE}Examples:${NC}
+  whisper-run audio.mp3
+  whisper-run --batch 4 --organize /path/to/folder
+  whisper-run --resume /path/to/folder
+  whisper-run --gpu-mem 70 --compute int8 video.mp4
+
+EOF
+    exit 1
+}
+
+# Initialize logging
+init_logging() {
+    mkdir -p "$STATE_DIR"
+    touch "$LOG_FILE"
+}
+
+log() {
+    local level="$1"
+    shift
+    local msg="$@"
+    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+    echo "[$timestamp] [$level] $msg" | tee -a "$LOG_FILE"
+}
+
+log_verbose() {
+    if [ "${VERBOSE:-false}" = "true" ]; then
+        log "DEBUG" "$@"
+    fi
+}
+
+# Parse arguments
+BEAM_SIZE=5
+VAD_FILTER=true
+INPUT=""
+GPU_MEM_THRESHOLD=80
+OUTPUT_DIR=""
+ORGANIZE_OUTPUT=false
+RESUME_MODE=false
+CLEAN_STATE=false
+VERBOSE=false
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --batch) BATCH_SIZE="$2"; shift 2 ;;
+        --compute) COMPUTE_TYPE="$2"; shift 2 ;;
+        --beam) BEAM_SIZE="$2"; shift 2 ;;
+        --no-vad) VAD_FILTER=false; shift ;;
+        --gpu-mem) GPU_MEM_THRESHOLD="$2"; shift 2 ;;
+        --output) OUTPUT_DIR="$2"; shift 2 ;;
+        --organize) ORGANIZE_OUTPUT=true; shift ;;
+        --resume) RESUME_MODE=true; shift ;;
+        --clean) CLEAN_STATE=true; shift ;;
+        --verbose) VERBOSE=true; shift ;;
+        -h|--help) usage ;;
+        *) INPUT="$1"; shift ;;
+    esac
+done
+
+if [ -z "$INPUT" ]; then
+    echo -e "${RED}Error: No input file or folder specified${NC}"
+    usage
+fi
+
+if [ "$CLEAN_STATE" = "true" ]; then
+    log "INFO" "Cleaning state directory..."
+    rm -rf "$STATE_DIR"
+fi
+
+init_logging
+
+log "INFO" "Starting transcription job"
+log "INFO" "Input: $INPUT | Batch: $BATCH_SIZE | Compute: $COMPUTE_TYPE"
+
+$PYTHON - << 'EOPYTHON'
+import os
+import re
+import sys
+import json
+from pathlib import Path
+from faster_whisper import WhisperModel
+from tqdm import tqdm
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import torch
+import time
+from datetime import datetime
+from collections import defaultdict
+
+# Config from bash
+MODEL_PATH = os.environ.get("MODEL_PATH", "/home/ehab/.cache/faster-whisper/medium")
+INPUT = os.environ.get("INPUT", "")
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "1"))
+COMPUTE_TYPE = os.environ.get("COMPUTE_TYPE", "float16")
+BEAM_SIZE = int(os.environ.get("BEAM_SIZE", "5"))
+VAD_FILTER = os.environ.get("VAD_FILTER", "true").lower() == "true"
+GPU_MEM_THRESHOLD = int(os.environ.get("GPU_MEM_THRESHOLD", "80"))
+OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "")
+ORGANIZE_OUTPUT = os.environ.get("ORGANIZE_OUTPUT", "false").lower() == "true"
+RESUME_MODE = os.environ.get("RESUME_MODE", "false").lower() == "true"
+VERBOSE = os.environ.get("VERBOSE", "false").lower() == "true"
+STATE_DIR = os.environ.get("STATE_DIR", ".whisper-state")
+MAX_RETRIES = 3
+
+PROGRESS_FILE = os.path.join(STATE_DIR, "progress.json")
+METRICS_FILE = os.path.join(STATE_DIR, "metrics.json")
+LOG_FILE = os.path.join(STATE_DIR, "transcription.log")
+
+# Color codes
+class Colors:
+    RED = '\033[0;31m'
+    GREEN = '\033[0;32m'
+    YELLOW = '\033[1;33m'
+    BLUE = '\033[0;34m'
+    CYAN = '\033[0;36m'
+    NC = '\033[0m'
+
+def colored(text, color):
+    return f"{color}{text}{Colors.NC}"
+
+def log_msg(level, msg):
+    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    log_entry = f"[{timestamp}] [{level}] {msg}"
+    print(log_entry)
+    with open(LOG_FILE, "a") as f:
+        f.write(log_entry + "\n")
+
+def load_progress():
+    """Load progress from previous run"""
+    if os.path.exists(PROGRESS_FILE) and RESUME_MODE:
+        try:
+            with open(PROGRESS_FILE, "r") as f:
+                return json.load(f)
+        except Exception as e:
+            log_msg("WARN", f"Failed to load progress: {e}")
+    return {"completed": {}, "failed": {}, "skipped": {}}
+
+def save_progress(progress):
+    """Save progress state"""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(PROGRESS_FILE, "w") as f:
+        json.dump(progress, f, indent=2)
+
+def save_metrics(metrics):
+    """Save performance metrics"""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(METRICS_FILE, "w") as f:
+        json.dump(metrics, f, indent=2)
+
+def check_gpu_memory():
+    """Monitor GPU memory usage"""
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            memory_used = torch.cuda.memory_allocated() / 1e9
+            memory_reserved = torch.cuda.memory_reserved() / 1e9
+            total_memory = torch.cuda.get_device_properties(0).total_memory / 1e9
+            percent_used = (memory_used / total_memory) * 100
+            
+            if VERBOSE:
+                log_msg("DEBUG", f"GPU Memory: {percent_used:.1f}% ({memory_used:.2f}GB/{total_memory:.2f}GB)")
+            
+            if percent_used > GPU_MEM_THRESHOLD:
+                log_msg("WARN", f"GPU memory at {percent_used:.1f}% (threshold: {GPU_MEM_THRESHOLD}%)")
+                torch.cuda.empty_cache()
+                return False
+            return True
+    except Exception as e:
+        log_msg("WARN", f"GPU memory check failed: {e}")
+    return True
+
+def clean_name(path: Path) -> str:
+    name = path.stem
+    name = name.replace(" ", "_")
+    name = re.sub(r"[^A-Za-z0-9._-]", "", name)
+    return name
+
+def format_timestamp(seconds):
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
+
+def detect_device():
+    try:
+        if torch.cuda.is_available():
+            return "cuda"
+    except Exception:
+        pass
+    return "cpu"
+
+def get_output_paths(file_path: Path, output_base: Path):
+    """Generate output file paths"""
+    safe_name = clean_name(file_path)
+    
+    if ORGANIZE_OUTPUT:
+        txt_path = output_base / "txt" / f"{safe_name}.txt"
+        srt_path = output_base / "srt" / f"{safe_name}.srt"
+        vtt_path = output_base / "vtt" / f"{safe_name}.vtt"
+        json_path = output_base / "json" / f"{safe_name}.json"
+        
+        for p in [txt_path, srt_path, vtt_path, json_path]:
+            p.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        txt_path = output_base / f"{safe_name}.txt"
+        srt_path = output_base / f"{safe_name}.srt"
+        vtt_path = output_base / f"{safe_name}.vtt"
+        json_path = output_base / f"{safe_name}.json"
+    
+    return txt_path, srt_path, vtt_path, json_path
+
+device = detect_device()
+log_msg("INFO", f"Using device: {device} | Compute type: {COMPUTE_TYPE}")
+log_msg("INFO", f"Parallel jobs: {BATCH_SIZE} | Beam size: {BEAM_SIZE} | VAD: {VAD_FILTER}")
+
+# Load model once
+model = WhisperModel(
+    MODEL_PATH,
+    device=device,
+    compute_type=COMPUTE_TYPE,
+    num_workers=2,
+    cpu_threads=4
+)
+
+# Load progress
+progress = load_progress()
+metrics = {"total_duration": 0, "transcription_time": 0, "files_processed": 0}
+
+def transcribe_one(file_path: Path, output_base: Path, retry_count=0):
+    """Transcribe with comprehensive error handling"""
+    start_time = time.time()
+    
+    try:
+        # Check GPU memory before processing
+        if not check_gpu_memory():
+            time.sleep(2)
+        
+        file_id = str(file_path)
+        
+        # Check if already completed
+        if file_id in progress["completed"]:
+            return f"{colored('SKIP', Colors.CYAN)}: {file_path.name} (already completed)"
+        
+        if file_id in progress["failed"]:
+            return f"{colored('SKIP', Colors.YELLOW)}: {file_path.name} (previously failed)"
+        
+        txt_path, srt_path, vtt_path, json_path = get_output_paths(file_path, output_base)
+        
+        # Skip if all outputs exist
+        if all([txt_path.exists(), srt_path.exists(), vtt_path.exists()]):
+            progress["skipped"][file_id] = {"name": file_path.name, "reason": "files_exist"}
+            save_progress(progress)
+            return f"{colored('SKIP', Colors.CYAN)}: {file_path.name} (already exists)"
+        
+        log_msg("INFO", f"Transcribing: {file_path.name}")
+        
+        segments, info = model.transcribe(
+            str(file_path),
+            language=None,
+            beam_size=BEAM_SIZE,
+            vad_filter=VAD_FILTER
+        )
+        
+        segments_list = list(segments)
+        
+        # Write outputs
+        txt_path.parent.mkdir(parents=True, exist_ok=True)
+        
+        with open(txt_path, "w", encoding="utf-8") as f:
+            for seg in segments_list:
+                f.write(seg.text + "\n")
+        
+        with open(srt_path, "w", encoding="utf-8") as f:
+            for idx, seg in enumerate(segments_list, 1):
+                start = format_timestamp(seg.start)
+                end = format_timestamp(seg.end)
+                f.write(f"{idx}\n{start} --> {end}\n{seg.text}\n\n")
+        
+        with open(vtt_path, "w", encoding="utf-8") as f:
+            f.write("WEBVTT\n\n")
+            for seg in segments_list:
+                start = format_timestamp(seg.start).replace(",", ".")
+                end = format_timestamp(seg.end).replace(",", ".")
+                f.write(f"{start} --> {end}\n{seg.text}\n\n")
+        
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "file": file_path.name,
+                "language": info.language,
+                "duration": info.duration,
+                "segments_count": len(segments_list),
+                "created_at": datetime.now().isoformat(),
+                "segments": [
+                    {
+                        "id": idx,
+                        "start": seg.start,
+                        "end": seg.end,
+                        "text": seg.text
+                    }
+                    for idx, seg in enumerate(segments_list)
+                ]
+            }, f, indent=2, ensure_ascii=False)
+        
+        elapsed = time.time() - start_time
+        metrics["total_duration"] += info.duration
+        metrics["transcription_time"] += elapsed
+        metrics["files_processed"] += 1
+        
+        progress["completed"][file_id] = {
+            "name": file_path.name,
+            "segments": len(segments_list),
+            "duration": info.duration,
+            "language": info.language,
+            "time": elapsed
+        }
+        save_progress(progress)
+        save_metrics(metrics)
+        
+        speed = info.duration / elapsed if elapsed > 0 else 0
+        return f"{colored('OK', Colors.GREEN)}: {file_path.name} ({len(segments_list)} segments, {speed:.2f}x speed)"
+    
+    except Exception as e:
+        if retry_count < MAX_RETRIES:
+            log_msg("WARN", f"Retrying {file_path.name} ({retry_count + 1}/{MAX_RETRIES})")
+            time.sleep(2)
+            return transcribe_one(file_path, output_base, retry_count + 1)
+        
+        progress["failed"][file_id] = {"name": file_path.name, "error": str(e)}
+        save_progress(progress)
+        log_msg("ERROR", f"{file_path.name}: {str(e)}")
+        return f"{colored('ERROR', Colors.RED)}: {file_path.name} - {str(e)[:50]}"
+
+# Main processing
+p = Path(INPUT)
+output_base = Path(OUTPUT_DIR) if OUTPUT_DIR else p if p.is_file() else p
+
+if p.is_file():
+    output_base = output_base.parent
+    result = transcribe_one(p, output_base)
+    print(result)
+
+elif p.is_dir():
+    exts = {".mp3", ".wav", ".m4a", ".flac", ".mp4", ".mkv", ".mov"}
+    files = sorted([f for f in p.iterdir() if f.suffix.lower() in exts])
+    
+    if not files:
+        log_msg("WARN", f"No audio/video files found in: {p}")
+        sys.exit(0)
+    
+    # Filter already processed
+    pending_files = [f for f in files if str(f) not in progress["completed"]]
+    
+    if RESUME_MODE and pending_files:
+        log_msg("INFO", f"Resume mode: {len(files) - len(pending_files)} completed, {len(pending_files)} pending")
+    else:
+        log_msg("INFO", f"Found {len(files)} files")
+    
+    if not pending_files:
+        log_msg("INFO", "All files already processed!")
+        sys.exit(0)
+    
+    if BATCH_SIZE > 1:
+        with ThreadPoolExecutor(max_workers=BATCH_SIZE) as executor:
+            futures = {executor.submit(transcribe_one, f, output_base): f for f in pending_files}
+            for future in tqdm(as_completed(futures), total=len(pending_files), desc="Files", unit="file"):
+                print(future.result())
+    else:
+        for f in tqdm(pending_files, desc="Files", unit="file"):
+            print(transcribe_one(f, output_base))
+
+else:
+    log_msg("ERROR", f"Path not found: {p}")
+    sys.exit(1)
+
+# Final summary
+print(f"\n{colored('=' * 60, Colors.BLUE)}")
+print(f"{colored('SUMMARY', Colors.BLUE)}")
+print(f"{colored('=' * 60, Colors.BLUE)}")
+print(f"Completed: {len(progress['completed'])}")
+print(f"Failed: {len(progress['failed'])}")
+print(f"Skipped: {len(progress['skipped'])}")
+print(f"Total audio duration: {metrics['total_duration']:.2f}s")
+print(f"Total transcription time: {metrics['transcription_time']:.2f}s")
+if metrics['transcription_time'] > 0:
+    avg_speed = metrics['total_duration'] / metrics['transcription_time']
+    print(f"Average speed: {avg_speed:.2f}x")
+print(f"Log file: {LOG_FILE}")
+if ORGANIZE_OUTPUT:
+    print(f"Organized outputs in: {output_base}")
+print(f"{colored('=' * 60, Colors.BLUE)}")
+
+EOPYTHON
